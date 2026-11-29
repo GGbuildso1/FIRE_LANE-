@@ -69,3 +69,8 @@ details summary{cursor:pointer;color:var(--pri);font-size:.8rem;font-weight:600}
 .foot{color:#66758d;font-size:.72rem;text-align:center}
 @media(max-width:900px){.kpis,.miles{grid-template-columns:1fr 1fr}.three{grid-template-columns:1fr}.ctrl{grid-template-columns:1fr 1fr}}
 @media(max-width:520px){.kpis,.miles,.ctrl{grid-template-columns:1fr}}
+.advice{display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap}
+.advice.warn{border-color:var(--y);background:rgba(244,199,107,.08)}.advice.bad{border-color:var(--r);background:rgba(242,141,148,.08)}
+.advice ul{margin:6px 0 0 18px;font-size:.84rem;color:#d3dcec;display:flex;flex-direction:column;gap:3px}
+.ret4{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}.pos{color:var(--g)!important}.tier em.neg{color:var(--r)}
+@media(max-width:900px){.ret4{grid-template-columns:1fr 1fr}}@media(max-width:520px){.ret4{grid-template-columns:1fr}}
