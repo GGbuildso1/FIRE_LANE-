@@ -53,8 +53,10 @@
     <label>Future vs past returns: <b id="cv-c"></b><input type="range" id="c-cut" min="50" max="100" value="70"></label>
   </div>
 
+  <div id="advice" class="card advice" hidden></div>
   <div class="kpis" id="kpis"></div>
   <div class="split" id="split"></div>
+  <div class="card" id="returns"></div>
 
   <nav class="tabs" id="tabs">
     <button class="tab active" data-t="t1">Growth chart</button><button class="tab" data-t="t2">Where to invest</button>
@@ -78,7 +80,7 @@
 <script>
 const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
 /* ---------- compact rupee formatting: 25000 -> ₹25K, 450000 -> ₹4.5L, 12000000 -> ₹1.2 Cr ---------- */
-function fmt(n){n=+n||0;const a=Math.abs(n);if(a>=1e7)return '₹'+(+(n/1e7).toFixed(2))+' Cr';if(a>=1e5)return '₹'+(+(n/1e5).toFixed(2))+'L';if(a>=1e3)return '₹'+(+(n/1e3).toFixed(1))+'K';return '₹'+Math.round(n)}
+function fmt(n){n=+n||0;if(n<0)return '−'+fmt(-n);const a=Math.abs(n);if(a>=1e7)return '₹'+(+(n/1e7).toFixed(2))+' Cr';if(a>=1e5)return '₹'+(+(n/1e5).toFixed(2))+'L';if(a>=1e3)return '₹'+(+(n/1e3).toFixed(1))+'K';return '₹'+Math.round(n)}
 /* ---------- parse "85K", "1.2L", "2Cr", "85000" -> number ---------- */
 function parseAmt(s){const m=String(s).replace(/[₹,\s]/g,'').toLowerCase().match(/^([\d.]+)(k|l|lac|lakh|lakhs|cr|crore|crores)?$/);if(!m)return NaN;const mul={k:1e3,l:1e5,lac:1e5,lakh:1e5,lakhs:1e5,cr:1e7,crore:1e7,crores:1e7}[m[2]]||1;return parseFloat(m[1])*mul}
 const amt=id=>parseAmt($('#'+id).value);
@@ -142,7 +144,7 @@ function render(d){
     <div class="card kpi"><small>Expected return (after haircut)</small><strong>${d.mf_rate}%</strong><em>Blended past ${d.hill.blended_cagr}% · risk ${d.hill.blended_risk}%</em></div>
     <div class="card kpi"><small>Worst-case dip (year ${d.stress.year})</small><strong class="neg">−${fmt(Math.abs(d.stress.amount))}</strong><em>${d.stress.pct}% on a ${fmt(d.stress.base)} corpus</em></div>`;
   $('#split').innerHTML=`<div class="sbar"><span class="g" style="width:${w.green}%">Green ${w.green}%</span><span class="y" style="width:${w.yellow}%">Yellow ${w.yellow}%</span><span class="r" style="width:${w.red}%">Red ${w.red}%</span></div>`;
-  drawChart(d);renderMiles(d);renderInvest(d);renderFunds(d);renderAlgo(d);
+  renderAdvice(d);renderReturns(d);drawChart(d);renderMiles(d);renderInvest(d);renderFunds(d);renderAlgo(d);
 }
 
 /* ---------- chart with hover tooltip ---------- */
@@ -165,6 +167,34 @@ function drawChart(d){
     tip.hidden=false;tip.innerHTML=`<b>Year ${r.year}</b><br>Expected ${fmt(v(r,'mid'))}<br>Weak ${fmt(v(r,'low'))} · Strong ${fmt(v(r,'high'))}<br>Target ${fmt(tg(r))}`;
     const bx=svg.parentElement.getBoundingClientRect();tip.style.left=Math.min(bx.width-170,Math.max(0,ev.clientX-bx.left+12))+'px';tip.style.top='10px'};
   svg.onmouseleave=()=>{tip.hidden=true;$('#cx').setAttribute('hidden','')};
+}
+/* ---------- goal-feasibility banner: tells the user when to change risk profile or when the goal is impractical ---------- */
+function renderAdvice(d){
+  const a=d.advice,el=$('#advice');
+  if(a.status==='ok'){el.hidden=true;return}
+  el.hidden=false;
+  if(a.status==='switch'){
+    el.className='card advice warn';
+    el.innerHTML=`<div><b>${a.message}</b><p class="muted">Staying on ${a.current} would leave you short of ${fmt(d.target)}.</p></div><button class="btn" id="swbtn" type="button">Switch to ${a.suggested}</button>`;
+    $('#swbtn').onclick=()=>{S.profile=a.suggested;$$('#prof button').forEach(x=>x.classList.toggle('on',x.dataset.p===S.profile));load()};
+  }else{
+    el.className='card advice bad';
+    el.innerHTML=`<div><b>${a.message}</b><p class="muted">Aggressive reaches about ${fmt(a.reachable)} (today's money) in ${$('#c-horizon').value} years. To hit ${fmt(d.target)} you could:</p>
+      <ul><li>invest about <b>${fmt(a.needed_sip)}/month</b> (your surplus is ${fmt(d.surplus)}), or</li>
+      <li>${a.years_needed?'extend the plan to about <b>'+a.years_needed+' years</b>':'extend the plan far beyond 40 years'}, or</li>
+      <li>lower the target to about <b>${fmt(a.reachable)}</b>.</li></ul></div>`;
+  }
+}
+/* ---------- nominal vs inflation-adjusted returns on the money invested ---------- */
+function renderReturns(d){
+  const r=d.returns,sg=v=>(v>=0?'+':'')+v+'%';
+  $('#returns').innerHTML=`<h3 style="margin-top:0">What your money becomes by year ${r.year} (inflation ${Math.round(d.infl*100)}%)</h3>
+   <div class="ret4">
+    <div class="tier"><small>You put in</small><strong>${fmt(r.invested)}</strong><em>${fmt(r.invested_real)} in today's money</em></div>
+    <div class="tier"><small>Nominal value (future ₹)</small><strong>${fmt(r.nominal)}</strong><em class="pos">Return ${fmt(r.nominal_gain)} (${sg(r.nominal_pct)} on invested)</em></div>
+    <div class="tier"><small>Inflation-adjusted value</small><strong>${fmt(r.real)}</strong><em class="${r.real_gain>=0?'pos':'neg'}">Real return ${fmt(r.real_gain)} (${sg(r.real_pct)})</em></div>
+    <div class="tier"><small>Eaten by inflation</small><strong class="neg">${fmt(-r.eaten)}</strong><em>${r.eaten_pct}% of the future value</em></div>
+   </div>`;
 }
 function renderMiles(d){$('#miles').innerHTML=d.astar.milestones.map(m=>`<div class="tier"><small>${m.pct}% of target · ${fmt(m.goal)}</small><strong>${m.year==null?'Not reached':'Year '+m.year}</strong><em>A* path</em></div>`).join('')}
 
@@ -191,7 +221,7 @@ function renderAlgo(d){
   const aoHtml=ao.tiers.map(t=>`<tr><td><span class="pill ${t.tier[0]}">${t.tier}</span> OR</td><td>${t.options.map(o=>`<span class="opt ${o.id===t.best?'win':''}">${nm(o.id)}: <b>${o.cost}</b></span>`).join('')}</td><td>${nm(t.best)}</td></tr>`).join('');
   const hcHtml=hc.restarts.map(r=>`<tr class="${r.score===hc.score?'win':''}"><td>${r.restart}</td><td>${r.weights.green}/${r.weights.yellow}/${r.weights.red}</td><td>${r.score}</td></tr>`).join('');
   const asHtml=as.path.map(p=>`<tr><td>${p.year}</td><td>${p.action}</td><td>${fmt(p.sip)}/mo</td><td>${fmt(p.corpus)}</td></tr>`).join('');
-  const tb=d.table.map(r=>`<tr><td>${r.year}</td><td>${fmt(r.fd)}</td><td>${fmt(r.mf)}</td><td>${fmt(r.nominal)}</td><td>${fmt(r.real)}</td></tr>`).join('');
+  const tb=d.table.map(r=>`<tr><td>${r.year}</td><td>${fmt(r.invested)}</td><td>${fmt(r.fd)}</td><td>${fmt(r.mf)}</td><td>${fmt(r.nominal)}</td><td>${fmt(r.real)}</td><td class="neg">${fmt(r.real-r.nominal)}</td></tr>`).join('');
   $('#t4').innerHTML=`
   <h3>3 · AO* AND-OR search → one fund per tier</h3>
   <p class="muted">Root is an AND node: reserve AND Green AND Yellow AND Red must all be solved. Each tier is an OR node (choose one of 3 funds). Cost = ${ao.risk_weight} × volatility − (CAGR − expense ratio); lowest cost wins. AND total = <b>${ao.total_cost}</b>.</p>
@@ -201,7 +231,7 @@ function renderAlgo(d){
   <div class="table-wrap short"><table><thead><tr><th>Restart</th><th>G / Y / R %</th><th>Score</th></tr></thead><tbody>${hcHtml}</tbody></table></div>
   <h3>5 · Time-series simulation (nominal vs inflation-adjusted at ${Math.round(d.infl*100)}%)</h3>
   <p class="muted">Monthly loop: FD reserve compounds at the FD rate, mutual-fund bucket at ${d.mf_rate}%. Real = nominal ÷ (1+inflation)^year.</p>
-  <div class="table-wrap short"><table><thead><tr><th>Year</th><th>FD reserve</th><th>Mutual funds</th><th>Nominal</th><th>Real</th></tr></thead><tbody>${tb}</tbody></table></div>
+  <div class="table-wrap short"><table><thead><tr><th>Year</th><th>Invested</th><th>FD reserve</th><th>Mutual funds</th><th>Nominal</th><th>Real</th><th>Inflation ate</th></tr></thead><tbody>${tb}</tbody></table></div>
   <h3>6 · A* milestone pathfinding f(n) = g(n) + h(n)</h3>
   <p class="muted">${as.reached?'Goal reached':'Goal not reached in horizon'} after expanding <b>${as.expanded}</b> states. Each year chooses Steady SIP (×1.00) or Step-Up (×1.10). Path in today's rupees:</p>
   <div class="table-wrap short"><table><thead><tr><th>Year</th><th>Action</th><th>SIP</th><th>Corpus</th></tr></thead><tbody>${asHtml}</tbody></table></div>`;
