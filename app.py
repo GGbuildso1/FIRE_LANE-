@@ -193,7 +193,10 @@ def simulate_wealth_timeseries(invest, mf0, fd0, fd_target, fd_rate, mf_rate, ye
     fd_m = (1 + fd_rate) ** (1 / 12) - 1
     mf_m = (1 + mf_rate) ** (1 / 12) - 1
     fd, mf = fd0, mf0
-    rows = [dict(year=0, fd=round(fd), mf=round(mf), nominal=round(fd + mf), real=round(fd + mf))]
+    put = fd0 + mf0       # total rupees you have put in so far (face value)  -> "invested capital"
+    put_real = fd0 + mf0  # the same contributions expressed in today's rupees -> fair base for real returns
+    rows = [dict(year=0, fd=round(fd), mf=round(mf), nominal=round(fd + mf), real=round(fd + mf),
+                 invested=round(put), invested_real=round(put_real))]
     fire_year, built_month = None, (0 if fd0 >= fd_target else None)
     for m in range(1, years * 12 + 1):
         yr = (m - 1) // 12
@@ -203,13 +206,16 @@ def simulate_wealth_timeseries(invest, mf0, fd0, fd_target, fd_rate, mf_rate, ye
         to_fd = min(sip, max(0.0, fd_target - fd))  # reserve first ...
         fd += to_fd
         mf += sip - to_fd  # ... then everything else goes to mutual funds
+        put += sip
+        put_real += sip / (1 + infl) ** (m / 12)  # deflate each contribution to today's rupees
         if built_month is None and fd >= fd_target - 1:
             built_month = m
         if m % 12 == 0:  # year end: record nominal and inflation-adjusted values
             y = m // 12
             nominal = fd + mf
             real = nominal / (1 + infl) ** y
-            rows.append(dict(year=y, fd=round(fd), mf=round(mf), nominal=round(nominal), real=round(real)))
+            rows.append(dict(year=y, fd=round(fd), mf=round(mf), nominal=round(nominal), real=round(real),
+                             invested=round(put), invested_real=round(put_real)))
             if fire_year is None and real >= fire_target:
                 fire_year = y
     return rows, fire_year, built_month
@@ -280,6 +286,62 @@ def index():
     return render_template("index.html")
 
 
+def evaluate_profile(profile, p):
+    """Runs AO* -> hill climbing -> simulation for ONE risk profile. Used for the chosen profile
+    and, by the advisor below, for every other profile so we can compare them."""
+    ao = run_ao_star_selection(profile)
+    hc = run_hill_climbing_weights(profile, ao["picks"])
+    mf_rate = hc["blended_cagr"] / 100 * p["haircut"]
+    spread = hc["blended_risk"] / 100 * 0.5
+    args = (p["invest"], p["mf0"], p["fd0"], p["fd_target"], p["fd_rate"])
+    mid, fire, built = simulate_wealth_timeseries(*args, mf_rate, p["horizon"], p["stepup"], p["infl"], p["target"])
+    low, fire_l, _ = simulate_wealth_timeseries(*args, max(p["fd_rate"], mf_rate - spread), p["horizon"], p["stepup"], p["infl"], p["target"])
+    high, fire_h, _ = simulate_wealth_timeseries(*args, mf_rate + spread, p["horizon"], p["stepup"], p["infl"], p["target"])
+    return dict(ao=ao, hc=hc, mf_rate=mf_rate, mid=mid, low=low, high=high, fire=fire, fire_l=fire_l, fire_h=fire_h, built=built)
+
+
+def advise_profile(current, cur, p):
+    """GOAL-FEASIBILITY ADVISOR.
+    If the goal is NOT reached in the horizon with the chosen profile, test the other profiles in
+    order of increasing risk and recommend the lowest-risk one that reaches it. If even Aggressive
+    fails, say so and compute what would work: a higher monthly SIP, more years, or a smaller target."""
+    if cur["fire"] is not None:
+        return dict(status="ok", current=current)
+    order = ["Conservative", "Moderate", "Aggressive"]
+    for name in order[order.index(current) + 1:]:  # only profiles riskier than the current one
+        r = evaluate_profile(name, p)
+        if r["fire"] is not None:
+            return dict(status="switch", current=current, suggested=name, year=r["fire"],
+                        message=f"For your goal you should choose {name} rather than {current}: "
+                                f"{current} does not reach the target in {p['horizon']} years, {name} does (by year {r['fire']}).")
+    agg = cur if current == "Aggressive" else evaluate_profile("Aggressive", p)
+    # even Aggressive fails -> compute three ways out
+    q = dict(p, horizon=50)
+    longer = evaluate_profile("Aggressive", q)["fire"]  # years needed if you keep investing the same amount
+    lo, hi = p["invest"], max(p["invest"], 1000.0) * 64  # bisection: smallest monthly SIP that works
+    for _ in range(18):
+        mid_ = (lo + hi) / 2
+        if evaluate_profile("Aggressive", dict(p, invest=mid_))["fire"] is not None:
+            hi = mid_
+        else:
+            lo = mid_
+    return dict(status="impractical", current=current, years_needed=longer, needed_sip=round(hi),
+                reachable=agg["mid"][-1]["real"],
+                message=f"This goal is impractical in {p['horizon']} years: even Aggressive falls short.")
+
+
+def returns_summary(rows, infl):
+    """Nominal vs inflation-adjusted returns on the money you put in, at the end of the horizon."""
+    r = rows[-1]
+    inv, inv_r = max(r["invested"], 1), max(r["invested_real"], 1)
+    return dict(year=r["year"], invested=r["invested"], invested_real=r["invested_real"],
+                nominal=r["nominal"], nominal_gain=r["nominal"] - r["invested"],
+                nominal_pct=round((r["nominal"] / inv - 1) * 100, 1),
+                real=r["real"], real_gain=r["real"] - r["invested_real"],
+                real_pct=round((r["real"] / inv_r - 1) * 100, 1),
+                eaten=r["nominal"] - r["real"], eaten_pct=round((1 - r["real"] / max(r["nominal"], 1)) * 100, 1))
+
+
 @app.post("/api/plan")
 def plan():
     d = request.get_json(silent=True) or {}
@@ -290,29 +352,24 @@ def plan():
     profile = d.get("profile") if d.get("profile") in PROFILES else "Moderate"
     horizon = int(num(d, "horizon", 25, 1, 40))
     infl = round(num(d, "infl", 6, 5, 7)) / 100  # inflation limited to 5-7 %
-    stepup = num(d, "stepup", 7, 0, 15) / 100
-    haircut = num(d, "haircut", 70, 50, 100) / 100  # share of past-decade return we expect going forward
-    target = num(d, "target", 300 * expenses, 1e5, 1e11)
-    mf0 = num(d, "corpus", 0, 0, 1e11)
-    fd0 = num(d, "emergency", 0, 0, 1e11)
-    fd_rate = num(d, "fd", 6.5, 3, 10) / 100
-
     fd_target = EMERGENCY_MONTHS * expenses  # 12 x expenses (fixed rule)
+    fd0 = num(d, "emergency", 0, 0, 1e11)
+    p = dict(invest=invest, mf0=num(d, "corpus", 0, 0, 1e11), fd0=fd0, fd_target=fd_target,
+             fd_rate=num(d, "fd", 6.5, 3, 10) / 100, horizon=horizon, infl=infl,
+             stepup=num(d, "stepup", 7, 0, 15) / 100,
+             haircut=num(d, "haircut", 70, 50, 100) / 100,  # share of past-decade return we expect going forward
+             target=num(d, "target", 300 * expenses, 1e5, 1e11))
     gap = max(0.0, fd_target - fd0)
     build_months = None if gap > 0 and invest <= 0 else (math.ceil(gap / invest) if gap > 0 else 0)
 
-    ao = run_ao_star_selection(profile)  # step 1: which fund in each tier
-    hc = run_hill_climbing_weights(profile, ao["picks"])  # step 2: how much in each tier
-    mf_rate = hc["blended_cagr"] / 100 * haircut  # forward-looking blended return
-    spread = hc["blended_risk"] / 100 * 0.5
-    mid, fire, built = simulate_wealth_timeseries(invest, mf0, fd0, fd_target, fd_rate, mf_rate, horizon, stepup, infl, target)
-    low, fire_l, _ = simulate_wealth_timeseries(invest, mf0, fd0, fd_target, fd_rate, max(fd_rate, mf_rate - spread), horizon, stepup, infl, target)
-    high, fire_h, _ = simulate_wealth_timeseries(invest, mf0, fd0, fd_target, fd_rate, mf_rate + spread, horizon, stepup, infl, target)
+    cur = evaluate_profile(profile, p)  # steps 1-3: AO* -> hill climbing -> simulation
+    ao, hc, mid, low, high = cur["ao"], cur["hc"], cur["mid"], cur["low"], cur["high"]
+    mf_rate = cur["mf_rate"]
     real_rate = (1 + mf_rate) / (1 + infl) - 1
-    astar = run_astar_fire_path(target, invest, mf0, real_rate, build_months or 0, max(horizon, 1))
+    astar = run_astar_fire_path(p["target"], invest, p["mf0"], real_rate, build_months or 0, max(horizon, 1))  # step 4
+    advice = advise_profile(profile, cur, p)  # feasibility check (switch profile / impractical)
 
     sel = {t: next(f for f in FUNDS if f["id"] == ao["picks"][t]) for t in TIERS}
-    post_sip = invest  # SIP split across the 3 AO* picks once the reserve is full
     costs = {o["id"]: o["cost"] for t in ao["tiers"] for o in t["options"]}
     funds = []
     for f in FUNDS:
@@ -320,19 +377,20 @@ def plan():
                    analysis=analyse(f), selected=ao["picks"][f["tier"]] == f["id"])
         if row["selected"]:
             row["weight"] = hc["weights"][f["tier"]]
-            row["monthly"] = round(post_sip * row["weight"] / 100)
+            row["monthly"] = round(invest * row["weight"] / 100)
         funds.append(row)
 
-    dip_pct = sum(hc["weights"][t] / 100 * sel[t]["mdd"] for t in TIERS)  # worst-case dip if every pick repeats its worst fall
+    dip_pct = sum(hc["weights"][t] / 100 * sel[t]["mdd"] for t in TIERS)  # worst case if every pick repeats its worst fall
     dip_year = max(1, round(horizon * 0.6))
     dip_base = mid[min(dip_year, len(mid) - 1)]["nominal"]
     proj = [dict(year=i, low=low[i]["nominal"], mid=mid[i]["nominal"], high=high[i]["nominal"],
                  f=(1 + infl) ** i) for i in range(len(mid))]
     return jsonify(dict(
-        surplus=round(surplus), invest=round(invest), profile=profile, target=round(target), infl=infl,
-        emergency=dict(target=round(fd_target), have=round(fd0), gap=round(gap), months=build_months, built=built),
-        ao=ao, hill=hc, funds=funds, projection=proj, table=mid, fire=dict(mid=fire, low=fire_l, high=fire_h),
-        astar=astar, mf_rate=round(mf_rate * 100, 2),
+        surplus=round(surplus), invest=round(invest), profile=profile, target=round(p["target"]), infl=infl,
+        emergency=dict(target=round(fd_target), have=round(fd0), gap=round(gap), months=build_months, built=cur["built"]),
+        ao=ao, hill=hc, funds=funds, projection=proj, table=mid,
+        fire=dict(mid=cur["fire"], low=cur["fire_l"], high=cur["fire_h"]),
+        astar=astar, mf_rate=round(mf_rate * 100, 2), advice=advice, returns=returns_summary(mid, infl),
         stress=dict(pct=round(dip_pct, 1), amount=round(dip_base * dip_pct / 100), year=dip_year, base=dip_base),
     ))
 
